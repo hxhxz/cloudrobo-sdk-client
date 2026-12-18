@@ -1,0 +1,51 @@
+[build-system]
+requires = ["setuptools>=61.0", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "hw-cloudrobo-model"
+version = "0.1.0"
+description = "CloudRobo Offline Model Deployment, Local Pilot Proxy, and Package Download CLI"
+readme = "README.md"
+requires-python = ">=3.8"
+authors = [{name = "Huawei Cloud CloudRobo Team", email = "hwcloudrobo@huawei.com"}]
+license = {text = "Apache-2.0"}
+classifiers = [
+    "Development Status :: 3 - Alpha",
+    "Intended Audience :: Developers",
+    "License :: OSI Approved :: Apache Software License",
+    "Operating System :: POSIX :: Linux",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.8",
+    "Programming Language :: Python :: 3.9",
+    "Programming Language :: Python :: 3.10",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Topic :: Software Development :: Libraries :: Python Modules",
+]
+dependencies = [
+    "click>=8.0",
+    "pyyaml>=5.0",
+    "requests>=2.25",
+]
+
+[project.optional-dependencies]
+cloud = [
+    "hw-cloudrobo-core>=0.1.0",
+]
+dev = [
+    "pytest>=7.0",
+]
+
+[project.scripts]
+pilot-proxy = "cloudrobo_model.proxy.cli:main"
+
+[project.entry-points."cloudrobo.groups"]
+model = "cloudrobo_model.edge.cli:model"
+model-package = "cloudrobo_model.cloud.cli:model_package"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.setuptools.package-data]
+cloudrobo_model = ["proxy/bootstrap/*.py"]
