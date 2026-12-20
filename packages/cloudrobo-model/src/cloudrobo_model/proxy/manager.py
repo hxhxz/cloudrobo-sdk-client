@@ -27,7 +27,6 @@ from ..common.errors import (
 from ..common.package import (
     ManifestInfo,
     UnitSpec,
-    WrapInfo,
     load_manifest,
     load_wrap,
     parse_iso8601_utc,

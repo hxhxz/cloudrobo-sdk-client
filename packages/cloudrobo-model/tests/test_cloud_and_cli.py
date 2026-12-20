@@ -14,8 +14,19 @@ import pytest
 from click.testing import CliRunner
 
 from cloudrobo_model.cloud.cli import model_package
-from cloudrobo_model.cloud.downloader import ModelPackageDownloader
-from cloudrobo_model.common.errors import E_CHECKSUM, E_PERMISSION_DENIED, ModelEdgeError
+from cloudrobo_model.cloud.downloader import (
+    ISSUE_CACHE_FILENAME,
+    ModelPackageDownloader,
+    download_presigned_file,
+    parse_presigned_url_expires,
+)
+from cloudrobo_model.common.errors import (
+    E_ALREADY_ISSUED,
+    E_CHECKSUM,
+    E_DOWNLOAD_FAILED,
+    E_PERMISSION_DENIED,
+    ModelEdgeError,
+)
 from cloudrobo_model.common.package import load_wrap, verify_checksums_v2, verify_runtime_and_table
 from cloudrobo_model.edge.cli import model
 from conftest import (
@@ -73,9 +84,17 @@ def _sha256_bytes(data: bytes) -> str:
 
 
 class _FakePresignedResponse:
-    def __init__(self, content: bytes, status_code: int = 200) -> None:
+    def __init__(
+        self,
+        content: bytes,
+        status_code: int = 200,
+        headers=None,
+        text: str = "",
+    ) -> None:
         self._content = content
         self.status_code = status_code
+        self.headers = headers or {}
+        self.text = text
 
     def __enter__(self):
         return self
@@ -431,3 +450,427 @@ def test_downloader_adapts_current_server_response_format(tmp_path: Path):
     assert wrap.kdf_salt is not None and len(wrap.kdf_salt) == 16
     assert wrap.kdf_iterations == 10000
     verify_runtime_and_table(out_dir, wrap, runtime_wb_ver_fn=lambda _: "26.1.0")
+
+
+class _FakeObsClient:
+    def __init__(self, objects_by_key):
+        self.objects_by_key = objects_by_key
+        self.last_list_error = None
+        self.last_download_error = None
+        self.download_calls = []
+
+    def list_objects(self, prefix="", max_keys=1000, bucket_name=None):
+        res = []
+        for key, meta in sorted(self.objects_by_key.items()):
+            if key.startswith(prefix):
+                data = meta["data"]
+                etag = meta.get("etag")
+                if etag is None and data is not None:
+                    etag = '"' + hashlib.md5(data).hexdigest() + '"'
+                res.append(
+                    {
+                        "key": key,
+                        "size": meta.get("size", len(data) if data is not None else 0),
+                        "etag": etag,
+                    }
+                )
+        return res
+
+    def download_file(self, obs_path, local_path, bucket_name=None, enable_checkpoint=True, part_size=5242880):
+        self.download_calls.append((bucket_name, obs_path))
+        meta = self.objects_by_key.get(obs_path)
+        if not meta or meta.get("fail"):
+            self.last_download_error = {"status": 404, "error_code": "NoSuchKey"}
+            return False
+        Path(local_path).parent.mkdir(parents=True, exist_ok=True)
+        Path(local_path).write_bytes(meta["data"])
+        return True
+
+
+def test_downloader_obs_directory_lists_and_downloads_assets_with_etag(tmp_path: Path):
+    src_pkg = build_sample_package(tmp_path / "src", wb_ver="26.1.0")
+    so_bytes = (src_pkg / "lib" / "liblicense_runtime.so").read_bytes()
+    bin_bytes = (src_pkg / "lib" / "device_whitebox.bin").read_bytes()
+
+    obs_prefix = "asset/t1/w1/{0}/{1}/".format(TEST_ASSET_ID, TEST_VERSION_ID)
+    obs_objects = {obs_prefix: {"data": b"", "size": 0}}
+    for path in sorted(src_pkg.rglob("*")):
+        if path.is_file():
+            rel = path.relative_to(src_pkg).as_posix()
+            if rel in (
+                "CHECKSUMS.json",
+                "security/model_key_wrap.json",
+                "lib/liblicense_runtime.so",
+                "lib/device_whitebox.bin",
+            ):
+                continue
+            obs_objects[obs_prefix + rel] = {"data": path.read_bytes()}
+
+    fake_obs = _FakeObsClient(obs_objects)
+    obs_url = "obs://cloudrobo-bucket/" + obs_prefix
+    so_url = "https://obs.example.com/liblicense_runtime.so?Expires=2000000000&Signature=S"
+    wbbin_url = "https://obs.example.com/whitebox_table.bin?Expires=2000000000&Signature=W"
+
+    mock_http = MagicMock()
+    mock_http.config = MagicMock(verify_ssl=False, ca_bundle="")
+    mock_http.config.get_endpoint.return_value = "https://pilot-manager.example.com"
+    mock_http.post.return_value = {
+        "asset_download_url": obs_url,
+        "so_download_url": so_url,
+        "wbbin_download_url": wbbin_url,
+        "checksum": {"bin": "sha256:" + _sha256_bytes(bin_bytes)},
+        "wb_ver": "26.1.0",
+        "kdf": make_kdf_gcm_fields(ct_len=36, include_salt_iterations=True),
+        "expires_at": "2027-11-12 12:01:59",
+        "encrypted_at": "2026-12-20 02:07:52",
+        "issued_at": "2026-12-20 02:07:52",
+        "user_id": TEST_USER_ID,
+        "tenant_id": TEST_TENANT_ID,
+    }
+
+    def fake_get(url, headers=None, stream=True, timeout=60.0, verify=True):
+        if url == so_url:
+            return _FakePresignedResponse(
+                so_bytes,
+                headers={
+                    "Content-Length": str(len(so_bytes)),
+                    "ETag": '"' + hashlib.md5(so_bytes).hexdigest() + '"',
+                },
+            )
+        if url == wbbin_url:
+            return _FakePresignedResponse(
+                bin_bytes,
+                headers={
+                    "Content-Length": str(len(bin_bytes)),
+                    "ETag": '"' + hashlib.md5(bin_bytes).hexdigest() + '"',
+                },
+            )
+        raise AssertionError("Unexpected URL: " + url)
+
+    fake_sess = MagicMock()
+    fake_sess.get.side_effect = fake_get
+
+    out_dir = tmp_path / "obs_out"
+    downloader = ModelPackageDownloader(
+        http_client=mock_http,
+        presigned_session=fake_sess,
+        obs_client=fake_obs,
+        now_fn=lambda: 1700000000.0,
+    )
+    res = downloader.download(
+        robot_id=TEST_ROBOT_ID,
+        asset_id=TEST_ASSET_ID,
+        version_id=TEST_VERSION_ID,
+        device_id=TEST_DEVICE_ID,
+        robot_sn=TEST_ROBOT_SN,
+        output_dir=out_dir,
+    )
+
+    assert len(fake_obs.download_calls) >= 4
+    assert res.checksum_file.is_file()
+    verify_checksums_v2(out_dir)
+    wrap = load_wrap(out_dir)
+    verify_runtime_and_table(out_dir, wrap, runtime_wb_ver_fn=lambda _: "26.1.0")
+    assert not (tmp_path / ".obs_out.download").exists()
+
+
+def test_downloader_obs_directory_errors_empty_traversal_and_bad_etag(tmp_path: Path):
+    base_resp = {
+        "asset_download_url": "obs://bkt/asset/p/",
+        "so_download_url": "https://obs.example.com/so?Expires=2000000000",
+        "wbbin_download_url": "https://obs.example.com/bin?Expires=2000000000",
+        "checksum": {"bin": "sha256:" + ("a" * 64)},
+        "wb_ver": "26.1.0",
+        "kdf": make_kdf_gcm_fields(ct_len=36, include_salt_iterations=True),
+        "expires_at": TEST_EXPIRES_AT,
+        "encrypted_at": TEST_ENCRYPTED_AT,
+        "issued_at": TEST_ISSUED_AT,
+        "user_id": TEST_USER_ID,
+        "tenant_id": TEST_TENANT_ID,
+    }
+    mock_http = MagicMock()
+    mock_http.config = MagicMock(verify_ssl=False, ca_bundle="")
+    mock_http.config.get_endpoint.return_value = "https://pilot-manager.example.com"
+    mock_http.post.return_value = base_resp
+
+    # Empty OBS dir -> 404
+    d_empty = ModelPackageDownloader(
+        http_client=mock_http,
+        obs_client=_FakeObsClient({}),
+        now_fn=lambda: 1700000000.0,
+    )
+    with pytest.raises(ModelEdgeError) as exc_empty:
+        d_empty.download(TEST_ROBOT_ID, TEST_ASSET_ID, TEST_VERSION_ID, TEST_DEVICE_ID, TEST_ROBOT_SN, tmp_path / "e1")
+    assert exc_empty.value.code == E_DOWNLOAD_FAILED
+    assert exc_empty.value.http_status == 404
+
+    # Path traversal key -> 400
+    d_trav = ModelPackageDownloader(
+        http_client=mock_http,
+        obs_client=_FakeObsClient({"asset/p/../../evil.txt": {"data": b"bad"}}),
+        now_fn=lambda: 1700000000.0,
+    )
+    with pytest.raises(ModelEdgeError) as exc_trav:
+        d_trav.download(TEST_ROBOT_ID, TEST_ASSET_ID, TEST_VERSION_ID, TEST_DEVICE_ID, TEST_ROBOT_SN, tmp_path / "e2")
+    assert exc_trav.value.code == E_DOWNLOAD_FAILED
+    assert exc_trav.value.http_status == 400
+
+    # Bad single-part ETag -> E_CHECKSUM
+    d_etag = ModelPackageDownloader(
+        http_client=mock_http,
+        obs_client=_FakeObsClient({"asset/p/manifest.json": {"data": b"{}", "etag": '"' + ("0" * 32) + '"'}}),
+        now_fn=lambda: 1700000000.0,
+    )
+    with pytest.raises(ModelEdgeError) as exc_etag:
+        d_etag.download(TEST_ROBOT_ID, TEST_ASSET_ID, TEST_VERSION_ID, TEST_DEVICE_ID, TEST_ROBOT_SN, tmp_path / "e3")
+    assert exc_etag.value.code == E_CHECKSUM
+
+
+def test_downloader_p0_reuses_issue_cache_without_reposting_and_cleans_on_success(tmp_path: Path):
+    src_pkg = build_sample_package(tmp_path / "src")
+    archive_bytes = _make_tar_gz_bytes(src_pkg)
+    so_bytes = (src_pkg / "lib" / "liblicense_runtime.so").read_bytes()
+    bin_bytes = (src_pkg / "lib" / "device_whitebox.bin").read_bytes()
+
+    asset_url = "https://obs.example.com/pkg.tar.gz?Expires=2000000000"
+    so_url = "https://obs.example.com/liblicense_runtime.so?Expires=2000000000"
+    wbbin_url = "https://obs.example.com/whitebox_table.bin?Expires=2000000000"
+
+    mock_http = MagicMock()
+    mock_http.config = MagicMock(verify_ssl=False, ca_bundle="")
+    mock_http.config.get_endpoint.return_value = "https://pilot-manager.example.com"
+    mock_http.post.return_value = {
+        "asset_download_url": asset_url,
+        "so_download_url": so_url,
+        "wbbin_download_url": wbbin_url,
+        "checksum": {"bin": "sha256:" + _sha256_bytes(bin_bytes)},
+        "wb_ver": "hiwb/1.0.0+wb/1",
+        "kdf": make_kdf_gcm_fields(),
+        "expires_at": TEST_EXPIRES_AT,
+        "encrypted_at": TEST_ENCRYPTED_AT,
+        "issued_at": TEST_ISSUED_AT,
+        "user_id": TEST_USER_ID,
+        "tenant_id": TEST_TENANT_ID,
+    }
+
+    fail_bin = {"should_fail": True}
+    so_get_count = {"n": 0}
+
+    def fake_get(url, headers=None, stream=True, timeout=60.0, verify=True):
+        if url == asset_url:
+            return _FakePresignedResponse(archive_bytes)
+        if url == so_url:
+            so_get_count["n"] += 1
+            return _FakePresignedResponse(so_bytes)
+        if url == wbbin_url:
+            if fail_bin["should_fail"]:
+                xml = (
+                    "<Error><Code>NoSuchKey</Code><Message>The specified key does not exist.</Message>"
+                    "<RequestId>REQ-404-BIN</RequestId></Error>"
+                )
+                return _FakePresignedResponse(b"", status_code=404, text=xml)
+            return _FakePresignedResponse(bin_bytes)
+        raise AssertionError("Unexpected URL: " + url)
+
+    fake_sess = MagicMock()
+    fake_sess.get.side_effect = fake_get
+
+    out_dir = tmp_path / "retry_pkg"
+    downloader = ModelPackageDownloader(
+        http_client=mock_http,
+        presigned_session=fake_sess,
+        now_fn=lambda: 1700000000.0,
+    )
+
+    # First attempt fails on wbbin 404 -> preserves issue_response.json & accurate 404 OBS error
+    with pytest.raises(ModelEdgeError) as exc:
+        downloader.download(TEST_ROBOT_ID, TEST_ASSET_ID, TEST_VERSION_ID, TEST_DEVICE_ID, TEST_ROBOT_SN, out_dir)
+    assert exc.value.code == E_DOWNLOAD_FAILED
+    assert exc.value.http_status == 404
+    assert "device_whitebox.bin" in exc.value.message
+    assert "NoSuchKey" in exc.value.message
+    assert "REQ-404-BIN" in exc.value.message
+    assert not out_dir.exists()
+    assert (tmp_path / ".retry_pkg.download" / ISSUE_CACHE_FILENAME).is_file()
+
+    # Second attempt succeeds WITHOUT calling POST /model-packages again (no SN burn!)
+    fail_bin["should_fail"] = False
+    res = downloader.download(TEST_ROBOT_ID, TEST_ASSET_ID, TEST_VERSION_ID, TEST_DEVICE_ID, TEST_ROBOT_SN, out_dir)
+    assert mock_http.post.call_count == 1
+    assert so_get_count["n"] == 1
+    assert res.checksum_file.is_file()
+    assert not (tmp_path / ".retry_pkg.download").exists()
+
+
+def test_downloader_p0_409_conflict_maps_to_already_issued_and_cleans_empty_cache(tmp_path: Path):
+    from cloudrobo_core.sdk.exceptions import ResourceConflictError
+
+    mock_http = MagicMock()
+    mock_http.config = MagicMock(verify_ssl=False, ca_bundle="")
+    mock_http.config.get_endpoint.return_value = "https://pilot-manager.example.com"
+    mock_http.post.side_effect = ResourceConflictError(
+        "[CloudRobo.04011042] Robot SN SN-Z200-004 already issued.; solution: contact ops"
+    )
+
+    out_dir = tmp_path / "conflict_pkg"
+    downloader = ModelPackageDownloader(http_client=mock_http)
+    with pytest.raises(ModelEdgeError) as exc:
+        downloader.download(TEST_ROBOT_ID, TEST_ASSET_ID, TEST_VERSION_ID, TEST_DEVICE_ID, TEST_ROBOT_SN, out_dir)
+    assert exc.value.code == E_ALREADY_ISSUED
+    assert exc.value.http_status == 409
+    assert "CloudRobo.04011042" in exc.value.message
+    assert "contact ops" in exc.value.message
+    assert not (tmp_path / ".conflict_pkg.download").exists()
+
+
+def test_presigned_ttl_expiry_and_content_length_and_etag_checks(tmp_path: Path):
+    expired_url = "https://obs.example.com/so?Expires=1700000000&Signature=S"
+    assert parse_presigned_url_expires(expired_url) == 1700000000
+
+    # Pre-flight expired URL rejected with 403 without hitting network
+    fake_sess = MagicMock()
+    with pytest.raises(ModelEdgeError) as exc_exp:
+        download_presigned_file(
+            expired_url,
+            tmp_path / "so",
+            session=fake_sess,
+            label="liblicense_runtime.so",
+            now_fn=lambda: 1700000100.0,
+        )
+    assert exc_exp.value.http_status == 403
+    assert exc_exp.value.details.get("url_expired") is True
+    assert fake_sess.get.call_count == 0
+
+    # Truncated Content-Length rejected
+    valid_url = "https://obs.example.com/so?Expires=2000000000&Signature=S"
+    fake_sess.get.return_value = _FakePresignedResponse(b"abc", headers={"Content-Length": "10"})
+    with pytest.raises(ModelEdgeError) as exc_trunc:
+        download_presigned_file(
+            valid_url,
+            tmp_path / "trunc_so",
+            session=fake_sess,
+            label="liblicense_runtime.so",
+            now_fn=lambda: 1700000000.0,
+        )
+    assert "truncated" in exc_trunc.value.message.lower()
+    assert (tmp_path / "trunc_so.part").is_file()
+
+    # Bad single-part ETag MD5 rejected with E_CHECKSUM; multipart ETag ('-2') skipped
+    fake_sess.get.return_value = _FakePresignedResponse(
+        b"payload",
+        headers={"Content-Length": "7", "ETag": '"' + ("f" * 32) + '"'},
+    )
+    with pytest.raises(ModelEdgeError) as exc_etag:
+        download_presigned_file(
+            valid_url,
+            tmp_path / "bad_etag",
+            session=fake_sess,
+            label="liblicense_runtime.so",
+            now_fn=lambda: 1700000000.0,
+        )
+    assert exc_etag.value.code == E_CHECKSUM
+
+    fake_sess.get.return_value = _FakePresignedResponse(
+        b"payload",
+        headers={"Content-Length": "7", "ETag": '"' + ("f" * 32) + '-2"'},
+    )
+    ok_path = download_presigned_file(
+        valid_url,
+        tmp_path / "multi_etag",
+        session=fake_sess,
+        label="liblicense_runtime.so",
+        now_fn=lambda: 1700000000.0,
+    )
+    assert ok_path.read_bytes() == b"payload"
+
+
+def test_revoke_api_and_cli_and_verbose_errors(tmp_path: Path, monkeypatch):
+    mock_http = MagicMock()
+    mock_http.config = MagicMock()
+    mock_http.config.get_endpoint.return_value = "https://pilot-manager.example.com"
+    mock_http.post.return_value = {"issue_id": "9", "status": "REVOKED"}
+
+    downloader = ModelPackageDownloader(http_client=mock_http)
+    res = downloader.revoke(
+        robot_id=TEST_ROBOT_ID,
+        asset_id=TEST_ASSET_ID,
+        version_id=TEST_VERSION_ID,
+        device_id=TEST_DEVICE_ID,
+        reason="test",
+    )
+    assert res.issue_id == "9"
+    assert res.status == "REVOKED"
+    called_url = mock_http.post.call_args[0][0]
+    called_json = mock_http.post.call_args[1]["json"]
+    assert called_url == "https://pilot-manager.example.com/v1/robots/{0}/model-packages/revoke".format(TEST_ROBOT_ID)
+    assert called_json == {
+        "asset_id": TEST_ASSET_ID,
+        "version_id": TEST_VERSION_ID,
+        "device_id": TEST_DEVICE_ID,
+        "reason": "test",
+    }
+
+    # CLI revoke command
+    import cloudrobo_model.cloud.downloader as dl_mod
+
+    monkeypatch.setattr(dl_mod, "ModelPackageDownloader", lambda endpoint=None, obs_endpoint=None: downloader)
+    runner = CliRunner()
+    r = runner.invoke(
+        model_package,
+        [
+            "revoke",
+            "--robot-id",
+            TEST_ROBOT_ID,
+            "--asset-id",
+            TEST_ASSET_ID,
+            "--version-id",
+            TEST_VERSION_ID,
+            "--device-id",
+            TEST_DEVICE_ID,
+            "--reason",
+            "test",
+            "--json-output",
+        ],
+    )
+    assert r.exit_code == 0, r.output
+    out = json.loads(r.output)
+    assert out["issue_id"] == "9"
+    assert out["status"] == "REVOKED"
+
+    # CLI --verbose prints details & traceback on ModelEdgeError
+    class _FailingDownloader:
+        def __init__(self, endpoint=None, obs_endpoint=None):
+            pass
+
+        def download(self, **kwargs):
+            raise ModelEdgeError(
+                E_ALREADY_ISSUED,
+                "Robot SN already issued",
+                http_status=409,
+                details={"server_error": "CloudRobo.04011042"},
+            )
+
+    monkeypatch.setattr(dl_mod, "ModelPackageDownloader", _FailingDownloader)
+    r_err = runner.invoke(
+        model_package,
+        [
+            "download",
+            "--robot-id",
+            TEST_ROBOT_ID,
+            "--asset-id",
+            TEST_ASSET_ID,
+            "--version-id",
+            TEST_VERSION_ID,
+            "--device-id",
+            TEST_DEVICE_ID,
+            "--robot-sn",
+            TEST_ROBOT_SN,
+            "--output-dir",
+            str(tmp_path / "out"),
+            "--verbose",
+        ],
+    )
+    assert r_err.exit_code == 1
+    assert "[E_ALREADY_ISSUED]" in r_err.output
+    assert "CloudRobo.04011042" in r_err.output
+    assert "Traceback" in r_err.output

@@ -3,17 +3,52 @@
 from __future__ import annotations
 
 import json
+import os
 import sys
+import traceback
 from pathlib import Path
 from typing import Optional
 
 import click
 
-from ..common.config import EdgeConfig, load_edge_config, save_robot_sn
+from ..common.config import load_edge_config, save_robot_sn
 from ..common.errors import ModelEdgeError
 from ..proxy.runtime import LicenseRuntimeAdapter
 from .installer import install_package
 from .proxy_client import PilotProxyClient
+
+
+def _ensure_utf8_console() -> None:
+    if sys.platform != "win32":
+        return
+    try:
+        import ctypes
+
+        if hasattr(sys.stdout, "isatty") and sys.stdout.isatty():
+            ctypes.windll.kernel32.SetConsoleOutputCP(65001)
+            ctypes.windll.kernel32.SetConsoleCP(65001)
+    except Exception:
+        pass
+    for stream in (sys.stdout, sys.stderr):
+        try:
+            if hasattr(stream, "reconfigure"):
+                stream.reconfigure(encoding="utf-8", errors="replace")
+        except Exception:
+            pass
+
+
+def _is_verbose() -> bool:
+    if "--verbose" in sys.argv or "-v" in sys.argv:
+        return True
+    env_val = (os.environ.get("CLOUDROBO_VERBOSE") or "").strip().lower()
+    if env_val in ("1", "true", "yes"):
+        return True
+    ctx = click.get_current_context(silent=True)
+    while ctx is not None:
+        if isinstance(ctx.params, dict) and ctx.params.get("verbose"):
+            return True
+        ctx = ctx.parent
+    return False
 
 
 def _build_config_and_client(
@@ -34,13 +69,20 @@ def _build_config_and_client(
 
 def _exit_on_error(err: ModelEdgeError) -> None:
     click.echo("[{0}] {1}".format(err.code, err.message), err=True)
+    if _is_verbose():
+        if err.details:
+            click.echo(
+                "Details: {0}".format(json.dumps(err.details, ensure_ascii=False, default=str)),
+                err=True,
+            )
+        traceback.print_exc()
     sys.exit(1)
 
 
 @click.group()
 def model() -> None:
     """端侧离线模型管理命令组 (install/start/stop/status/list)"""
-    pass
+    _ensure_utf8_console()
 
 
 @model.command("install")

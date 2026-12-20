@@ -12,10 +12,11 @@ CloudRobo 离线模型部署、端侧 `pilot-proxy` 长驻服务与运维机离�
   - 默认监听 Unix Domain Socket（`/run/pilot-proxy/proxy.sock`，`0660` + `SO_PEERCRED`），可选 `--listen 127.0.0.1:PORT` 调试模式。
   - 通过 `pass_fds` + `CLOUDROBO_MEMFD_MAP` + `PYTHONPATH` 内置 `sitecustomize.py` 向算法进程无侵入注入 `MemExtFinder`（同时支持 C++ `dlopen`/`fd`/`fexec` 按 `depends` 拓扑序加载）。
   - 维护不含任何密钥的 `state.json` 支持重启恢复；自动清理断电/崩溃残留的失效 `.install.lock`；到期采用方案 A（拒绝新 `start`，已运行实例继续运行、`status` 标注 `EXPIRED`）。
-- `cloudrobo model-package download`（有网运维机 CLI，云端依赖懒加载）：
-  - 复用 `hw-cloudrobo-core` 鉴权与 SSL 配置，请求 `POST /v1/robots/{robot_id}/model-packages`（自动携带 `Idempotency-Key`）。
-  - 通过预签名 URL 断点续传下载三个产物：`asset_download_url`（资产包，按文件内容魔数自动识别 zip/tar）、`so_download_url`（`lib/liblicense_runtime.so`）、`wbbin_download_url`（`lib/device_whitebox.bin`），并按 `checksum.bin` 校验白盒表完整性。
+- `cloudrobo model-package download` / `revoke`（有网运维机 CLI，云端依赖懒加载）：
+  - 复用 `hw-cloudrobo-core` 鉴权与 SSL 配置，请求 `POST /v1/robots/{robot_id}/model-packages`（自动携带 `Idempotency-Key`），并在下载开始前将签发响应缓存到 `.{output_dir}.download/issue_response.json`（`0600`），使预签名 URL 有效期内的重试直接复用缓存续传而不重复 POST 消耗 `robot_sn`。
+  - 支持通过 OBS SDK 列出并依次下载 `obs://` 目录形式的 `asset_download_url`（同时兼容预签名归档 URL），并通过预签名 URL 断点续传下载 `so_download_url`（`lib/liblicense_runtime.so`）与 `wbbin_download_url`（`lib/device_whitebox.bin`）；执行 `Content-Length`/`Content-Range`、单段 `ETag` MD5、预签名 URL TTL 与 `checksum.bin` SHA-256 校验。
   - 在暂存目录剥离临时下载 URL、补齐 `robot_id`/`robot_sn`/`device_id`/`asset_id`/`version_id` 写入 `security/model_key_wrap.json` 并生成 `CHECKSUMS.json` v2，最后原子提交（失败自动回滚不留半成品）。
+  - `cloudrobo model-package revoke`：调用 `POST /v1/robots/{robot_id}/model-packages/revoke` 吊销签发记录（仅供调试使用；正式环境需商务协商后调用）。
 - `native/`：
   - `include/wb_driver.h`：收敛后的 `liblicense_runtime.so` C ABI 头文件（独立 `.so` + 独立 `device_whitebox.bin` 模式，供云端编译侧使用）。
   - `src/deviceid.c` + `collect_deviceid` + `deviceid-helper`：零依赖同源设备指纹采集工具。
@@ -39,10 +40,9 @@ CloudRobo 离线模型部署、端侧 `pilot-proxy` 长驻服务与运维机离�
 
 ```json
 {
-  "asset_download_url": "https://obs.example.com/model/car-pose-ik/0.1.3",
-  "so_download_url": "https://obs.example.com/lib/liblicense_runtime.so",
-  "wbbin_download_url": "https://obs.example.com/lib/device_whitebox.bin",
-  "url_expires_at": "2027-03-31T00:00:00Z",
+  "asset_download_url": "obs://cloudrobo-bucket/asset/<tenant>/<workspace>/<asset_id>/<version_id>/",
+  "so_download_url": "https://obs.example.com/lib/liblicense_runtime.so?AccessKeyId=...&Expires=...&Signature=...",
+  "wbbin_download_url": "https://obs.example.com/lib/device_whitebox.bin?AccessKeyId=...&Expires=...&Signature=...",
   "checksum": {
     "bin": "sha256:..."
   },
